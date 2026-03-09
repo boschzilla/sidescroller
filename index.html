@@ -1,0 +1,792 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Side Scroller Showdown</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #111; touch-action: none; }
+canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+// ─── Setup ───────────────────────────────────────────────────────────
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ─── Game State ──────────────────────────────────────────────────────
+const STATE = { TITLE: 0, PLAYING: 1, DEAD: 2, GAMEOVER: 3 };
+let state = STATE.TITLE;
+let lives = 2;
+let score = 0;
+let deathTimer = 0;
+let gameOverTimer = 0;
+let justinCelebrating = false;
+let celebrateTimer = 0;
+let groundSpeed = 4;
+let obstacleTimer = 0;
+let obstacleInterval = 90; // frames between obstacles
+let minObstacleInterval = 45;
+let frameCount = 0;
+let lastDeathY = 0; // track where player died for animation
+
+// ─── Character Class ─────────────────────────────────────────────────
+function makeRunner(name, y, isPlayer) {
+  return {
+    name,
+    x: 80,
+    y: 0, // set dynamically
+    baseY: 0,
+    w: 40,
+    h: 60,
+    vy: 0,
+    jumping: false,
+    grounded: true,
+    isPlayer,
+    runFrame: 0,
+    runTimer: 0,
+    alive: true,
+    deathFrame: 0,
+  };
+}
+
+let justin, matt;
+let obstacles = []; // {x, laneTop: bool, lanBot: bool, w, h, type}
+
+function initGame() {
+  lives = 2;
+  score = 0;
+  state = STATE.PLAYING;
+  obstacles = [];
+  obstacleTimer = 60;
+  obstacleInterval = 90;
+  groundSpeed = 4;
+  frameCount = 0;
+  justinCelebrating = false;
+  celebrateTimer = 0;
+  initRunners();
+}
+
+function initRunners() {
+  justin = makeRunner('Justin Harvey', 0, false);
+  matt = makeRunner('Matt Shriner', 0, true);
+  matt.alive = true;
+  matt.deathFrame = 0;
+}
+
+// ─── Obstacles ───────────────────────────────────────────────────────
+function spawnObstacle() {
+  const hw = canvas.height / 2;
+  const types = ['rock', 'spike', 'barrel'];
+  const type = types[Math.floor(Math.random() * types.length)];
+  const h = 30 + Math.random() * 20;
+  const w = 25 + Math.random() * 15;
+  // Same obstacle appears in both lanes simultaneously
+  obstacles.push({
+    x: canvas.width + 20,
+    w, h, type,
+  });
+}
+
+// ─── Input ───────────────────────────────────────────────────────────
+let jumpPressed = false;
+
+function doJump() {
+  if (state === STATE.TITLE) { initGame(); return; }
+  if (state === STATE.GAMEOVER) { initGame(); return; }
+  if (state === STATE.DEAD) return;
+  if (matt.grounded && matt.alive) {
+    matt.vy = -12;
+    matt.jumping = true;
+    matt.grounded = false;
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+    e.preventDefault();
+    doJump();
+  }
+});
+canvas.addEventListener('touchstart', (e) => { e.preventDefault(); doJump(); });
+canvas.addEventListener('mousedown', (e) => { e.preventDefault(); doJump(); });
+
+// ─── Physics ─────────────────────────────────────────────────────────
+const GRAVITY = 0.65;
+
+function updateRunner(runner, groundY) {
+  runner.baseY = groundY - runner.h;
+  if (!runner.alive) return;
+
+  // Run animation
+  runner.runTimer++;
+  if (runner.runTimer > 6) { runner.runTimer = 0; runner.runFrame = (runner.runFrame + 1) % 4; }
+
+  // Gravity
+  if (!runner.grounded) {
+    runner.vy += GRAVITY;
+    runner.y += runner.vy;
+    if (runner.y >= runner.baseY) {
+      runner.y = runner.baseY;
+      runner.vy = 0;
+      runner.grounded = true;
+      runner.jumping = false;
+    }
+  } else {
+    runner.y = runner.baseY;
+  }
+}
+
+function justinAI(obstacle) {
+  // Justin always jumps perfectly — he jumps when obstacle is close enough
+  if (obstacle && justin.grounded) {
+    const dist = obstacle.x - justin.x;
+    if (dist < 120 && dist > 40) {
+      justin.vy = -12;
+      justin.jumping = true;
+      justin.grounded = false;
+    }
+  }
+}
+
+// ─── Collision ────────────────────────────────────────────────────────
+function checkCollision(runner, obs, groundY) {
+  const obsY = groundY - obs.h;
+  const rx = runner.x;
+  const ry = runner.y;
+  const rw = runner.w;
+  const rh = runner.h;
+  const ox = obs.x;
+  const oy = obsY;
+  const ow = obs.w;
+  const oh = obs.h;
+  return rx < ox + ow && rx + rw > ox && ry + rh > oy && ry < oy + oh;
+}
+
+// ─── Drawing Helpers ─────────────────────────────────────────────────
+function drawNinja(x, y, w, h, frame, jumping, celebrating) {
+  // Justin Harvey — badass ninja
+  const cx = x + w / 2;
+
+  if (celebrating) {
+    // Facing camera, pumping arms
+    // Body
+    ctx.fillStyle = '#1a1a1a';
+    ctx.fillRect(x + 5, y + 18, w - 10, h - 30);
+
+    // Head with mask
+    ctx.fillStyle = '#222';
+    ctx.beginPath();
+    ctx.arc(cx, y + 12, 12, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ninja mask slit (eyes)
+    ctx.fillStyle = '#c00';
+    ctx.fillRect(cx - 9, y + 9, 18, 4);
+    // Eyes through mask
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(cx - 6, y + 9, 4, 3);
+    ctx.fillRect(cx + 2, y + 9, 4, 3);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(cx - 5, y + 10, 2, 2);
+    ctx.fillRect(cx + 3, y + 10, 2, 2);
+
+    // Arms pumping up — animate
+    const pump = Math.sin(celebrateTimer * 0.15) * 8;
+    ctx.strokeStyle = '#1a1a1a';
+    ctx.lineWidth = 5;
+    // Left arm up
+    ctx.beginPath();
+    ctx.moveTo(x + 8, y + 22);
+    ctx.lineTo(x - 5, y + 5 - pump);
+    ctx.stroke();
+    // Right arm up
+    ctx.beginPath();
+    ctx.moveTo(x + w - 8, y + 22);
+    ctx.lineTo(x + w + 5, y + 5 + pump);
+    ctx.stroke();
+
+    // Fists
+    ctx.fillStyle = '#333';
+    ctx.beginPath(); ctx.arc(x - 5, y + 3 - pump, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + w + 5, y + 3 + pump, 4, 0, Math.PI * 2); ctx.fill();
+
+    // Legs
+    ctx.strokeStyle = '#111';
+    ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(cx - 6, y + h - 12); ctx.lineTo(cx - 8, y + h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 6, y + h - 12); ctx.lineTo(cx + 8, y + h); ctx.stroke();
+
+    // Ninja belt
+    ctx.fillStyle = '#c00';
+    ctx.fillRect(x + 5, y + 34, w - 10, 3);
+
+    return;
+  }
+
+  // Running / jumping ninja (facing right)
+  // Body — dark ninja suit
+  ctx.fillStyle = '#1a1a1a';
+  ctx.fillRect(x + 8, y + 18, w - 16, h - 30);
+
+  // Head
+  ctx.fillStyle = '#222';
+  ctx.beginPath();
+  ctx.arc(cx, y + 12, 11, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Mask band
+  ctx.fillStyle = '#c00';
+  ctx.fillRect(cx - 9, y + 9, 20, 4);
+  // Mask tail flowing behind
+  ctx.fillStyle = '#c00';
+  const tailWave = Math.sin(frame * 1.5) * 3;
+  ctx.beginPath();
+  ctx.moveTo(cx - 9, y + 9);
+  ctx.lineTo(x - 12, y + 6 + tailWave);
+  ctx.lineTo(x - 8, y + 14 + tailWave);
+  ctx.lineTo(cx - 9, y + 13);
+  ctx.fill();
+
+  // Eye (side view — one eye visible)
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(cx + 2, y + 9, 5, 3);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(cx + 4, y + 10, 2, 2);
+
+  // Arms
+  ctx.strokeStyle = '#1a1a1a';
+  ctx.lineWidth = 4;
+  if (jumping) {
+    // Arms spread for balance
+    ctx.beginPath(); ctx.moveTo(cx, y + 22); ctx.lineTo(x + w + 8, y + 15); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx, y + 22); ctx.lineTo(x - 8, y + 28); ctx.stroke();
+  } else {
+    // Running arms
+    const armSwing = Math.sin(frame * 2) * 12;
+    ctx.beginPath(); ctx.moveTo(cx, y + 24); ctx.lineTo(cx + 10, y + 24 + armSwing); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx, y + 24); ctx.lineTo(cx - 6, y + 24 - armSwing); ctx.stroke();
+  }
+
+  // Legs
+  ctx.strokeStyle = '#111';
+  ctx.lineWidth = 5;
+  if (jumping) {
+    // Tucked legs
+    ctx.beginPath(); ctx.moveTo(cx - 4, y + h - 12); ctx.lineTo(cx + 2, y + h - 5); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 4, y + h - 12); ctx.lineTo(cx + 10, y + h - 5); ctx.stroke();
+  } else {
+    const legSwing = Math.sin(frame * 2) * 10;
+    ctx.beginPath(); ctx.moveTo(cx - 2, y + h - 12); ctx.lineTo(cx - 2 + legSwing, y + h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 2, y + h - 12); ctx.lineTo(cx + 2 - legSwing, y + h); ctx.stroke();
+  }
+
+  // Ninja belt
+  ctx.fillStyle = '#c00';
+  ctx.fillRect(x + 8, y + 33, w - 16, 3);
+
+  // Katana on back
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx - 2, y + 10);
+  ctx.lineTo(cx - 8, y + h - 8);
+  ctx.stroke();
+  ctx.fillStyle = '#654';
+  ctx.fillRect(cx - 4, y + 10, 4, 6);
+}
+
+function drawMatt(x, y, w, h, frame, jumping, alive) {
+  const cx = x + w / 2;
+
+  if (!alive) {
+    // Death pose — lying on ground
+    ctx.save();
+    ctx.translate(cx, y + h);
+    ctx.rotate(Math.PI / 2);
+    ctx.translate(-cx, -(y + h));
+
+    // Body in blue gi
+    ctx.fillStyle = '#2255cc';
+    ctx.fillRect(x + 6, y + 16, w - 12, h - 28);
+    // Head
+    ctx.fillStyle = '#e8c090';
+    ctx.beginPath(); ctx.arc(cx, y + 12, 11, 0, Math.PI * 2); ctx.fill();
+    // X eyes
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(cx - 6, y + 8); ctx.lineTo(cx - 2, y + 12); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx - 2, y + 8); ctx.lineTo(cx - 6, y + 12); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 2, y + 8); ctx.lineTo(cx + 6, y + 12); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 6, y + 8); ctx.lineTo(cx + 2, y + 12); ctx.stroke();
+
+    ctx.restore();
+    return;
+  }
+
+  // Matt Shriner — blue gi, gray hair, facing right
+  // Body — blue gi
+  ctx.fillStyle = '#2255cc';
+  ctx.fillRect(x + 6, y + 16, w - 12, h - 28);
+
+  // Gi overlap line
+  ctx.strokeStyle = '#1a3fa0';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(cx, y + 16); ctx.lineTo(cx - 3, y + h - 14); ctx.stroke();
+
+  // Belt (white)
+  ctx.fillStyle = '#ddd';
+  ctx.fillRect(x + 6, y + 34, w - 12, 3);
+
+  // Head
+  ctx.fillStyle = '#e8c090';
+  ctx.beginPath();
+  ctx.arc(cx, y + 12, 11, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Gray hair
+  ctx.fillStyle = '#999';
+  ctx.beginPath();
+  ctx.arc(cx, y + 8, 11, Math.PI, 0);
+  ctx.fill();
+  // Hair spikes / texture
+  ctx.fillStyle = '#888';
+  for (let i = -8; i < 8; i += 4) {
+    ctx.fillRect(cx + i, y, 3, 6);
+  }
+
+  // Eye (side view)
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(cx + 2, y + 9, 5, 4);
+  ctx.fillStyle = '#333';
+  ctx.fillRect(cx + 4, y + 10, 2, 2);
+
+  // Slight smile
+  ctx.strokeStyle = '#a07050';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(cx + 4, y + 15, 3, 0, Math.PI);
+  ctx.stroke();
+
+  // Arms
+  ctx.strokeStyle = '#2255cc';
+  ctx.lineWidth = 5;
+  if (jumping) {
+    ctx.beginPath(); ctx.moveTo(cx, y + 22); ctx.lineTo(x + w + 5, y + 18); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx, y + 22); ctx.lineTo(x - 5, y + 30); ctx.stroke();
+  } else {
+    const armSwing = Math.sin(frame * 2) * 10;
+    ctx.beginPath(); ctx.moveTo(cx, y + 22); ctx.lineTo(cx + 8, y + 24 + armSwing); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx, y + 22); ctx.lineTo(cx - 5, y + 24 - armSwing); ctx.stroke();
+  }
+  // Hands
+  ctx.fillStyle = '#e8c090';
+  if (jumping) {
+    ctx.beginPath(); ctx.arc(x + w + 5, y + 18, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x - 5, y + 30, 3, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Legs — blue gi pants
+  ctx.strokeStyle = '#1a44aa';
+  ctx.lineWidth = 6;
+  if (jumping) {
+    ctx.beginPath(); ctx.moveTo(cx - 4, y + h - 12); ctx.lineTo(cx, y + h - 4); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 4, y + h - 12); ctx.lineTo(cx + 8, y + h - 4); ctx.stroke();
+  } else {
+    const legSwing = Math.sin(frame * 2) * 10;
+    ctx.beginPath(); ctx.moveTo(cx - 2, y + h - 12); ctx.lineTo(cx - 2 + legSwing, y + h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 2, y + h - 12); ctx.lineTo(cx + 2 - legSwing, y + h); ctx.stroke();
+  }
+
+  // Bare feet / sandals
+  ctx.fillStyle = '#e8c090';
+  if (!jumping) {
+    const legSwing = Math.sin(frame * 2) * 10;
+    ctx.fillRect(cx - 4 + legSwing, y + h - 2, 8, 3);
+    ctx.fillRect(cx, y + h - 2 , 8, 3);
+  }
+}
+
+function drawObstacle(x, groundY, obs) {
+  const obsY = groundY - obs.h;
+
+  if (obs.type === 'rock') {
+    ctx.fillStyle = '#666';
+    ctx.beginPath();
+    ctx.moveTo(x, groundY);
+    ctx.lineTo(x + obs.w * 0.2, obsY);
+    ctx.lineTo(x + obs.w * 0.5, obsY - 5);
+    ctx.lineTo(x + obs.w * 0.8, obsY + 3);
+    ctx.lineTo(x + obs.w, groundY);
+    ctx.fill();
+    ctx.strokeStyle = '#555';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  } else if (obs.type === 'spike') {
+    ctx.fillStyle = '#c33';
+    ctx.beginPath();
+    ctx.moveTo(x, groundY);
+    ctx.lineTo(x + obs.w / 2, obsY - 8);
+    ctx.lineTo(x + obs.w, groundY);
+    ctx.fill();
+    ctx.fillStyle = '#a22';
+    ctx.beginPath();
+    ctx.moveTo(x + 5, groundY);
+    ctx.lineTo(x + obs.w / 2 + 3, obsY);
+    ctx.lineTo(x + obs.w - 3, groundY);
+    ctx.fill();
+  } else {
+    // barrel
+    ctx.fillStyle = '#8B4513';
+    ctx.fillRect(x, obsY, obs.w, obs.h);
+    ctx.strokeStyle = '#654321';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, obsY, obs.w, obs.h);
+    // bands
+    ctx.fillStyle = '#555';
+    ctx.fillRect(x, obsY + 5, obs.w, 3);
+    ctx.fillRect(x, obsY + obs.h - 8, obs.w, 3);
+  }
+}
+
+// ─── Parallax background ────────────────────────────────────────────
+let bgOffset = 0;
+let cloudOffset = 0;
+
+function drawBackground(topY, botY, midY) {
+  const w = canvas.width;
+  const h = canvas.height;
+
+  // Sky gradient — top lane
+  const skyGrad = ctx.createLinearGradient(0, topY, 0, midY);
+  skyGrad.addColorStop(0, '#1a0a2e');
+  skyGrad.addColorStop(0.5, '#2d1b69');
+  skyGrad.addColorStop(1, '#1a1a3e');
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, topY, w, midY - topY);
+
+  // Ground gradient — bottom lane
+  const groundGrad = ctx.createLinearGradient(0, midY, 0, h);
+  groundGrad.addColorStop(0, '#1a1a3e');
+  groundGrad.addColorStop(0.5, '#2d1b69');
+  groundGrad.addColorStop(1, '#1a0a2e');
+  ctx.fillStyle = groundGrad;
+  ctx.fillRect(0, midY, w, h - midY);
+
+  // Stars (static)
+  ctx.fillStyle = '#fff';
+  const seed = 42;
+  for (let i = 0; i < 30; i++) {
+    const sx = (((i * 7919 + seed) * 104729) % w);
+    const sy1 = topY + (((i * 6271 + seed) * 87811) % (midY - topY - 30));
+    const sy2 = midY + (((i * 5381 + seed) * 72901) % (h - midY - 30));
+    const size = (i % 3 === 0) ? 2 : 1;
+    ctx.fillRect(sx, sy1, size, size);
+    ctx.fillRect((sx + 150) % w, sy2, size, size);
+  }
+
+  // Scrolling city silhouette
+  bgOffset = (bgOffset + groundSpeed * 0.3) % (w * 2);
+  ctx.fillStyle = '#0d0d1a';
+  for (let i = 0; i < 3; i++) {
+    const bx = (i * 200 - bgOffset) % (w + 400) - 200;
+    const bh = 30 + (i * 37 % 40);
+    // Top lane buildings (grow down from top area)
+    ctx.fillRect(bx, midY - 15 - bh, 60, bh);
+    ctx.fillRect(bx + 70, midY - 15 - bh * 0.7, 40, bh * 0.7);
+    // Bottom lane buildings
+    ctx.fillRect(bx + 100, midY + 15, 60, bh);
+    ctx.fillRect(bx + 170, midY + 15, 40, bh * 0.7);
+  }
+
+  // Dividing line
+  ctx.strokeStyle = '#ff4444';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([10, 10]);
+  ctx.beginPath();
+  ctx.moveTo(0, midY);
+  ctx.lineTo(w, midY);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Lane labels
+  ctx.font = 'bold 14px monospace';
+  ctx.fillStyle = '#ff6666';
+  ctx.textAlign = 'left';
+  ctx.fillText('JUSTIN HARVEY — CPU', 10, topY + 18);
+  ctx.fillStyle = '#6699ff';
+  ctx.fillText('MATT SHRINER — PLAYER', 10, midY + 18);
+}
+
+function drawGround(groundY, width) {
+  ctx.fillStyle = '#333';
+  ctx.fillRect(0, groundY, width, 4);
+  // Ground hash marks (scrolling)
+  ctx.strokeStyle = '#444';
+  ctx.lineWidth = 1;
+  const hashOffset = bgOffset * 2 % 20;
+  for (let x = -hashOffset; x < width; x += 20) {
+    ctx.beginPath();
+    ctx.moveTo(x, groundY + 2);
+    ctx.lineTo(x + 8, groundY + 2);
+    ctx.stroke();
+  }
+}
+
+// ─── HUD ─────────────────────────────────────────────────────────────
+function drawHUD() {
+  const w = canvas.width;
+  ctx.textAlign = 'right';
+  ctx.font = 'bold 18px monospace';
+
+  // Score
+  ctx.fillStyle = '#fff';
+  ctx.fillText('SCORE: ' + score, w - 15, 25);
+
+  // Lives
+  ctx.fillStyle = '#f66';
+  ctx.fillText('LIVES: ' + '♥'.repeat(lives), w - 15, 50);
+
+  // Jump hint
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#666';
+  ctx.font = '12px monospace';
+  ctx.fillText('TAP / SPACE / ↑ to JUMP', w / 2, canvas.height - 10);
+}
+
+// ─── Title Screen ────────────────────────────────────────────────────
+function drawTitle() {
+  const w = canvas.width;
+  const h = canvas.height;
+  const cx = w / 2;
+  const cy = h / 2;
+
+  ctx.fillStyle = '#111';
+  ctx.fillRect(0, 0, w, h);
+
+  // Title
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff4444';
+  ctx.font = 'bold ' + Math.min(42, w * 0.08) + 'px monospace';
+  ctx.fillText('SIDE SCROLLER', cx, cy - 80);
+  ctx.fillText('SHOWDOWN', cx, cy - 40);
+
+  // VS display
+  ctx.font = 'bold ' + Math.min(20, w * 0.04) + 'px monospace';
+  ctx.fillStyle = '#ff6666';
+  ctx.fillText('JUSTIN HARVEY (CPU)', cx, cy + 10);
+  ctx.fillStyle = '#fff';
+  ctx.fillText('— VS —', cx, cy + 35);
+  ctx.fillStyle = '#6699ff';
+  ctx.fillText('MATT SHRINER (YOU)', cx, cy + 60);
+
+  // Blink prompt
+  if (Math.floor(Date.now() / 500) % 2) {
+    ctx.fillStyle = '#aaa';
+    ctx.font = '16px monospace';
+    ctx.fillText('TAP or press SPACE to start', cx, cy + 110);
+  }
+
+  // Draw characters facing each other
+  drawNinja(cx - 80, cy - 140, 40, 60, Math.floor(Date.now() / 200) % 4, false, false);
+  drawMatt(cx + 40, cy - 140, 40, 60, Math.floor(Date.now() / 200) % 4, false, true);
+}
+
+// ─── Game Over Screen ────────────────────────────────────────────────
+function drawGameOver() {
+  const w = canvas.width;
+  const h = canvas.height;
+  const cx = w / 2;
+  const cy = h / 2;
+
+  // Dim overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff4444';
+  ctx.font = 'bold ' + Math.min(48, w * 0.09) + 'px monospace';
+  ctx.fillText('GAME OVER', cx, cy - 60);
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px monospace';
+  ctx.fillText('SCORE: ' + score, cx, cy - 15);
+
+  ctx.fillStyle = '#ff6666';
+  ctx.font = '18px monospace';
+  ctx.fillText('Justin Harvey wins!', cx, cy + 20);
+
+  // Draw celebrating Justin
+  drawNinja(cx - 20, cy + 40, 40, 60, 0, false, true);
+
+  if (Math.floor(Date.now() / 500) % 2) {
+    ctx.fillStyle = '#aaa';
+    ctx.font = '16px monospace';
+    ctx.fillText('TAP or press SPACE to retry', cx, cy + 130);
+  }
+}
+
+// ─── Main Loop ───────────────────────────────────────────────────────
+function update() {
+  const w = canvas.width;
+  const h = canvas.height;
+  const midY = Math.floor(h / 2);
+  const topGroundY = midY - 15; // ground line for top lane
+  const botGroundY = h - 15;    // ground line for bottom lane
+
+  // Clear
+  ctx.clearRect(0, 0, w, h);
+
+  if (state === STATE.TITLE) {
+    drawTitle();
+    requestAnimationFrame(update);
+    return;
+  }
+
+  if (state === STATE.GAMEOVER) {
+    // Still draw the game scene behind
+    drawBackground(0, midY, midY);
+    drawGround(topGroundY, w);
+    drawGround(botGroundY, w);
+    drawGameOver();
+    celebrateTimer++;
+    requestAnimationFrame(update);
+    return;
+  }
+
+  frameCount++;
+
+  // Increase difficulty
+  if (frameCount % 300 === 0) {
+    groundSpeed = Math.min(10, groundSpeed + 0.3);
+    obstacleInterval = Math.max(minObstacleInterval, obstacleInterval - 3);
+  }
+
+  // Spawn obstacles
+  obstacleTimer--;
+  if (obstacleTimer <= 0 && state === STATE.PLAYING) {
+    spawnObstacle();
+    obstacleTimer = obstacleInterval + Math.floor(Math.random() * 30);
+  }
+
+  // Update obstacles
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    obstacles[i].x -= groundSpeed;
+    if (obstacles[i].x + obstacles[i].w < 0) {
+      // Passed both runners — score!
+      if (state === STATE.PLAYING) score++;
+      obstacles.splice(i, 1);
+    }
+  }
+
+  // Justin AI — find nearest obstacle
+  let nearest = null;
+  let nearestDist = Infinity;
+  for (const obs of obstacles) {
+    const d = obs.x - justin.x;
+    if (d > 0 && d < nearestDist) { nearestDist = d; nearest = obs; }
+  }
+  justinAI(nearest);
+
+  // Update runners
+  updateRunner(justin, topGroundY);
+  updateRunner(matt, botGroundY);
+
+  // Check collisions for Matt
+  if (state === STATE.PLAYING && matt.alive) {
+    for (const obs of obstacles) {
+      if (checkCollision(matt, obs, botGroundY)) {
+        matt.alive = false;
+        lives--;
+        lastDeathY = botGroundY;
+        deathTimer = 90; // frames to show death
+        state = STATE.DEAD;
+        justinCelebrating = true;
+        celebrateTimer = 0;
+        break;
+      }
+    }
+  }
+
+  // Death state timer
+  if (state === STATE.DEAD) {
+    deathTimer--;
+    celebrateTimer++;
+    if (deathTimer <= 0) {
+      if (lives <= 0) {
+        state = STATE.GAMEOVER;
+        gameOverTimer = 0;
+      } else {
+        // Respawn
+        state = STATE.PLAYING;
+        matt.alive = true;
+        matt.y = matt.baseY;
+        matt.vy = 0;
+        matt.grounded = true;
+        matt.jumping = false;
+        justinCelebrating = false;
+        obstacles = [];
+        obstacleTimer = 60;
+      }
+    }
+  }
+
+  // ─── Draw ──────────────────────────────────────────────────────
+  drawBackground(0, midY, midY);
+  drawGround(topGroundY, w);
+  drawGround(botGroundY, w);
+
+  // Draw obstacles in both lanes
+  for (const obs of obstacles) {
+    drawObstacle(obs.x, topGroundY, obs);
+    drawObstacle(obs.x, botGroundY, obs);
+  }
+
+  // Draw Justin
+  if (justinCelebrating && state === STATE.DEAD) {
+    drawNinja(justin.x, justin.y, justin.w, justin.h, justin.runFrame, false, true);
+  } else {
+    drawNinja(justin.x, justin.y, justin.w, justin.h, justin.runFrame, justin.jumping, false);
+  }
+
+  // Draw Matt
+  drawMatt(matt.x, matt.y, matt.w, matt.h, matt.runFrame, matt.jumping, matt.alive);
+
+  // Death flash
+  if (state === STATE.DEAD && deathTimer > 70) {
+    ctx.fillStyle = 'rgba(255,0,0,' + ((deathTimer - 70) / 20 * 0.4) + ')';
+    ctx.fillRect(0, midY, w, h - midY);
+  }
+
+  // Life lost text
+  if (state === STATE.DEAD) {
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff4444';
+    ctx.font = 'bold 28px monospace';
+    if (lives > 0) {
+      ctx.fillText('OUCH! ' + lives + ' ' + (lives === 1 ? 'LIFE' : 'LIVES') + ' LEFT', w / 2, midY + 60);
+    } else {
+      ctx.fillText('NO LIVES LEFT!', w / 2, midY + 60);
+    }
+  }
+
+  drawHUD();
+
+  requestAnimationFrame(update);
+}
+
+// ─── Start ───────────────────────────────────────────────────────────
+requestAnimationFrame(update);
+</script>
+</body>
+</html>
